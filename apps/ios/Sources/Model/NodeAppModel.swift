@@ -464,7 +464,21 @@ final class NodeAppModel {
     var connectedGatewayID: String?
     /// Whether the app may reconnect on its own. Written by user connect/disconnect, fixtures,
     /// and target review or ingress retirement; pauses live in the session phases.
-    private var reconnectAllowed: Bool = true
+    private enum GatewayReconnectDisposition {
+        case allowed
+        case suspended
+        case explicitlyDisconnected
+    }
+
+    private var reconnectDisposition: GatewayReconnectDisposition = .allowed
+
+    private var reconnectAllowed: Bool {
+        self.reconnectDisposition == .allowed
+    }
+
+    var shouldRescheduleBackgroundWakeRefresh: Bool {
+        self.reconnectDisposition != .explicitlyDisconnected
+    }
 
     /// Rate limits and rejected credentials are per device, so either session's pause stops both
     /// reconnect loops and every automatic reconnect.
@@ -3694,6 +3708,9 @@ extension NodeAppModel {
     }
 
     func beginGatewayConnectAttempt() -> UInt64 {
+        if self.reconnectDisposition == .explicitlyDisconnected {
+            self.reconnectDisposition = .suspended
+        }
         self.gatewayConnectGeneration &+= 1
         return self.gatewayConnectGeneration
     }
@@ -3838,10 +3855,10 @@ extension NodeAppModel {
         self.isAppleReviewDemoModeEnabled = false
         self.isScreenshotFixtureModeEnabled = false
         if disablePersistedAutoConnect {
-            self.disableGatewayAutoReconnect()
+            self.disableGatewayAutoReconnect(explicitDisconnect: true)
         } else if self.activeGatewayConnectConfig != nil {
             // Suspend only a live route. With nothing to suspend, resume would have nothing to undo.
-            self.reconnectAllowed = false
+            self.reconnectDisposition = .suspended
         }
         self.lastGatewayProblem = nil
         self.gatewayPreconnectProblem = nil
@@ -3865,10 +3882,14 @@ extension NodeAppModel {
         ShareGatewayRelaySettings.clearConfig()
     }
 
-    private func disableGatewayAutoReconnect() {
+    private func disableGatewayAutoReconnect(explicitDisconnect: Bool = false) {
         // Runtime teardown and persisted startup routing must move together. Otherwise a relaunch
         // during target review silently reconnects the gateway the user just left.
-        self.reconnectAllowed = false
+        if explicitDisconnect {
+            self.reconnectDisposition = .explicitlyDisconnected
+        } else if self.reconnectAllowed {
+            self.reconnectDisposition = .suspended
+        }
         UserDefaults.standard.set(false, forKey: "gateway.autoconnect")
     }
 }
@@ -3898,7 +3919,7 @@ extension NodeAppModel {
         self.chatSessionRoutingRestoreTask?.cancel()
         self.isAppleReviewDemoModeEnabled = false
         self.isScreenshotFixtureModeEnabled = false
-        self.reconnectAllowed = true
+        self.reconnectDisposition = .allowed
         // A new connect leaves any pause. A retained error is presentation history, not live control.
         self.connection = connection
         if !preservingGatewayProblem {
@@ -5287,7 +5308,7 @@ extension NodeAppModel {
         self.invalidateGatewayConnectAttempts()
         self.isAppleReviewDemoModeEnabled = !screenshot
         self.isScreenshotFixtureModeEnabled = screenshot
-        self.reconnectAllowed = false
+        self.reconnectDisposition = .suspended
         self.lastGatewayProblem = nil
         self.nodeGatewayTask?.cancel()
         self.nodeGatewayTask = nil
@@ -8015,15 +8036,12 @@ extension NodeAppModel {
         guard shouldContinue() else { return }
         let usesRelayTransport = await pushRegistrationManager.usesRelayTransport
         guard shouldContinue() else { return }
-        guard await self.canPublishAPNsRegistration(usesRelayTransport: usesRelayTransport) else { return }
-        guard shouldContinue() else { return }
         guard self.gatewayConnected else {
             if usesRelayTransport {
                 GatewayDiagnostics.pushRelay.skipped("gateway_offline")
             }
             return
         }
-        guard let nodeRoute = await nodeGateway.currentRoute(), shouldContinue() else { return }
         guard let token = apnsDeviceTokenHex?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty
         else {
@@ -8035,15 +8053,32 @@ extension NodeAppModel {
         let gatewayStableID = self.activeGatewayConnectConfig?.effectiveStableID
             ?? self.connectedGatewayID
             ?? ""
-        if !usesRelayTransport,
-           !Self.shouldPublishDirectAPNsRegistration(
-               token: token,
-               gatewayStableID: gatewayStableID,
-               lastToken: self.apnsLastRegisteredTokenHex,
-               lastGatewayStableID: self.apnsLastRegisteredGatewayStableID)
-        {
+        func needsSubmission() -> Bool {
+            usesRelayTransport || Self.shouldPublishDirectAPNsRegistration(
+                token: token,
+                gatewayStableID: gatewayStableID,
+                lastToken: self.apnsLastRegisteredTokenHex,
+                lastGatewayStableID: self.apnsLastRegisteredGatewayStableID)
+        }
+        guard needsSubmission() else { return }
+        guard !usesRelayTransport || self.operatorConnected else {
+            GatewayDiagnostics.pushRelay.skipped("operator_offline")
             return
         }
+        let generation = self.gatewayRouteGeneration
+        guard let nodeRoute = await nodeGateway.currentRoute(),
+              shouldContinue(), self.gatewayRouteGeneration == generation,
+              await self.canPublishAPNsRegistration(usesRelayTransport: usesRelayTransport)
+        else { return }
+        // The system settings read yields; stale or now-redundant attempts must not publish.
+        guard shouldContinue(),
+              await self.nodeGateway.currentRoute() == nodeRoute,
+              shouldContinue(),
+              self.gatewayRouteGeneration == generation,
+              self.gatewayConnected,
+              self.apnsDeviceTokenHex?.trimmingCharacters(in: .whitespacesAndNewlines) == token,
+              needsSubmission()
+        else { return }
         guard let topic = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
               !topic.isEmpty
         else {
