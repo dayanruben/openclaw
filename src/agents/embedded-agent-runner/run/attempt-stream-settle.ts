@@ -13,10 +13,16 @@ import { createCodexNativeWebSearchWrapper } from "../../../llm/providers/stream
 import { sessionMediaLocalRoots } from "../../../media/session-media-local-roots.js";
 import type { ProviderRuntimePluginHandle } from "../../../plugins/provider-hook-runtime.js";
 import { resolveProviderTextTransforms } from "../../../plugins/provider-runtime.js";
+import {
+  toolGrantNames,
+  readToolGrant,
+  createExactToolMatcher,
+} from "../../../shared/tool-grant.js";
 import { resolveAdmittedRunActiveAssertion } from "../../admitted-run-context.js";
 import type { AgentRunAttemptFailureSource } from "../../agent-run-terminal-outcome.js";
 import { OPENCLAW_AGENT_RUNTIME_ID } from "../../agent-runtime-id.js";
 import type { NativeWebSearchToolPolicyParams } from "../../codex-native-web-search-core.js";
+import { prepareDictationRoute } from "../../dictation-audio.js";
 import type { subscribeEmbeddedAgentSession } from "../../embedded-agent-subscribe.js";
 import { resolveImageSanitizationLimits } from "../../image-sanitization.js";
 import { resolveSelectedModelCredential } from "../../model-auth-selected-credential.js";
@@ -500,11 +506,13 @@ export async function prepareEmbeddedAttemptTransport(input: {
   });
   const {
     streamFn,
+    audioInputApi,
     strategy: streamStrategy,
     resolveOutputTokens: transportOutputTokens,
     wrapApiKey,
   } = selectEmbeddedAgentStream({
     currentStreamFn: defaultSessionStreamFn,
+    hasTools: session.agent.state?.tools?.length !== 0,
     providerStreamFn,
     providerOutputTokens: input.getProviderRuntimeHandle().plugin?.resolveRequestOutputTokens,
     sessionId: attempt.sessionId,
@@ -517,6 +525,12 @@ export async function prepareEmbeddedAttemptTransport(input: {
     authStorage: attempt.authStorage,
     assertCurrent: assertRunCurrent,
   });
+  await prepareDictationRoute(
+    attempt,
+    input.sessionAgentId,
+    audioInputApi,
+    resolvedTransport ?? effectiveExtraParams?.transport,
+  );
   const boundaryStreamFn = wrapStreamFnWithMessageTransform(
     streamFn,
     attempt.sessionForkRequest?.cachedReply
@@ -639,7 +653,10 @@ export async function prepareEmbeddedAttemptTransport(input: {
       (!attempt.toolExecutionAllow ||
         attempt.sessionForkRequest !== undefined ||
         isToolExecutionAllowed(attempt.toolExecutionAllow, "web_search")),
-    runtimeToolAllowlist: attempt.toolsAllow,
+    runtimeToolAllowlist:
+      attempt.exactToolGrant && !createExactToolMatcher(attempt.exactToolGrant)("web_search")
+        ? []
+        : toolGrantNames(readToolGrant(attempt)),
     sessionKey: input.sandboxSessionKey,
     sandboxToolPolicy: input.sandbox?.tools,
     messageProvider: attempt.messageProvider ?? attempt.messageChannel,
