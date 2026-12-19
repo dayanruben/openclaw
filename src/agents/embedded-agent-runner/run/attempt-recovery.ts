@@ -7,14 +7,17 @@ import { isTransientNetworkError } from "../../../infra/retryable-network-errors
 import { DEGENERATE_OUTPUT_ERROR_CODE, REPETITIVE_OUTPUT_ERROR_CODE } from "../../../llm/types.js";
 import { isRetryableAssistantError, isTerminalAssistantError } from "../../../llm/utils/retry.js";
 import { projectAgentRunAttemptTerminal } from "../../agent-run-terminal-outcome.js";
-import { allowDictationRecovery } from "../../dictation-audio.js";
 import { buildAssistantFailoverSignal } from "../../embedded-agent-helpers/assistant-message-failures.js";
 import {
+  describeFailoverError,
   findCliTerminalStopError,
   recordModelFallbackStop,
   resolveFailoverClassificationFromError,
 } from "../../failover-error.js";
-import { failoverReasonFromClassification } from "../../failover/classification-rules.js";
+import {
+  failoverReasonFromClassification,
+  inferSignalStatus,
+} from "../../failover/classification-rules.js";
 import { classifyFailoverSignal } from "../../failover/classify.js";
 import { getFailoverErrorCode } from "../../failover/error.js";
 import { resolveRetryAfterMs } from "../../failover/retry-evidence.js";
@@ -42,7 +45,10 @@ import type {
 } from "./compaction-runtime.js";
 import type { createEmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
 import type { PreparedEmbeddedRunInput } from "./execution-context.js";
-import type { createEmbeddedRunFailoverRetryController } from "./failover-retry-controller.js";
+import {
+  isConnectionFailureCode,
+  type createEmbeddedRunFailoverRetryController,
+} from "./failover-retry-controller.js";
 import { buildErrorAgentMeta } from "./helpers.js";
 import {
   canContinueSettledTranscript,
@@ -292,9 +298,6 @@ export async function recoverEmbeddedRunAttempt(input: {
   const settledRunTools = input.contextRecoveryState.observeToolSettlement(
     currentAttemptReplaySafe && attempt.itemLifecycle.startedCount === 0 ? undefined : settledTools,
   );
-  if (!allowDictationRecovery(params, settledRunTools)) {
-    return { action: "proceed" };
-  }
   const currentAuthProfileId = runtime.lastProfileId ?? preparedRuntime.preferredProfileId;
   const currentAuthProfileIdSource =
     currentAuthProfileId && currentAuthProfileId === preparedRuntime.lockedProfileId
@@ -559,6 +562,14 @@ export async function recoverEmbeddedRunAttempt(input: {
         : assistantSignal?.retryAfterMs,
       maxRetryDelayMs: attempt.providerRetryMaxDelayMs,
       failoverEligible: currentAttemptReplaySafe,
+      connectionFailureReplaySafe:
+        isConnectionFailureCode(retryCode) &&
+        currentAttemptReplaySafe &&
+        (Boolean(promptError) || providerTransportFailed === true) &&
+        inferSignalStatus(
+          promptError ? describeFailoverError(promptError) : (assistantSignal ?? {}),
+        ) === undefined &&
+        isEmbeddedRunReplaySafe(normalizedAttempt.replayState, attempt),
       onRetry: emitRetryStatus,
     }))
   ) {
